@@ -53,7 +53,12 @@ async fn start_stream_run_internal(
     }
 
     let run_id = uuid::Uuid::new_v4().to_string();
-    state.run_hub.create(&run_id, actor.clone()).await;
+    // Associate this run with `session_key` so the per-session
+    // broadcast (sessions.subscribe) sees its events fan out.
+    state
+        .run_hub
+        .create_for_session(&run_id, actor.clone(), Some(session_key.clone()))
+        .await;
 
     // Register with chat_abort controller for abort support
     let abort_entry =

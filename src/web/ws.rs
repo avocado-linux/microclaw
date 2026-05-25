@@ -117,6 +117,23 @@ struct SessionsListParams {
     search: Option<String>,
 }
 
+/// Params for `sessions.subscribe`. Caller supplies one or more
+/// `session_key`s; the server spawns a per-key forwarder that pipes
+/// chat events from every run targeting those sessions back to the
+/// WS. Forwarders self-terminate when the socket closes.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionsSubscribeParams {
+    /// Aliases accept both the camelCase + snake_case forms so
+    /// clients can pick whichever matches their style.
+    #[serde(
+        rename = "sessionKeys",
+        alias = "session_keys",
+        alias = "keys",
+    )]
+    session_keys: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionSettingParams {
@@ -550,6 +567,8 @@ async fn process_connect_frame(
                     "sessions.setReasoning",
                     "sessions.setLabel",
                     "sessions.list",
+                    "sessions.subscribe",
+                    "sessions.unsubscribe",
                     "agents.list",
                     "models.list",
                     "config.get",
@@ -980,6 +999,75 @@ async fn handle_request_frame(
             };
             let _ = send_json(sender, &res).await;
         }
+        "sessions.subscribe" => {
+            // Passive subscriber: tail chat events from any run that
+            // targets the given session_keys, including runs the
+            // caller didn't initiate (scheduled tasks, A2A peers,
+            // other clients). Read-scope is sufficient.
+            if !identity.allows(AuthScope::Read) {
+                let _ = send_error_response(sender, &id, "FORBIDDEN", "forbidden").await;
+                return Ok(());
+            }
+            let params = match serde_json::from_value::<SessionsSubscribeParams>(params) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = send_error_response(
+                        sender,
+                        &id,
+                        "INVALID_REQUEST",
+                        &format!("invalid sessions.subscribe params: {err}"),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+            if params.session_keys.is_empty() {
+                let _ = send_error_response(
+                    sender,
+                    &id,
+                    "INVALID_REQUEST",
+                    "sessionKeys must contain at least one entry",
+                )
+                .await;
+                return Ok(());
+            }
+            for key in &params.session_keys {
+                spawn_session_event_forwarder(
+                    state.clone(),
+                    sender.clone(),
+                    key.clone(),
+                );
+            }
+            let res = ResponseFrame {
+                kind: "res",
+                id: &id,
+                ok: true,
+                payload: Some(json!({
+                    "ok": true,
+                    "subscribed": params.session_keys,
+                })),
+                error: None,
+            };
+            let _ = send_json(sender, &res).await;
+        }
+        "sessions.unsubscribe" => {
+            // Placeholder: subscriber tasks self-terminate when the
+            // socket closes; per-key teardown isn't tracked yet. Ack
+            // so clients with cleanup logic don't fail; revisit when
+            // we need true individual-key unsubscribe.
+            if !identity.allows(AuthScope::Read) {
+                let _ = send_error_response(sender, &id, "FORBIDDEN", "forbidden").await;
+                return Ok(());
+            }
+            let res = ResponseFrame {
+                kind: "res",
+                id: &id,
+                ok: true,
+                payload: Some(json!({ "ok": true, "note": "individual-key unsubscribe is not yet implemented; close the socket to drop all subscriptions" })),
+                error: None,
+            };
+            let _ = send_json(sender, &res).await;
+        }
         "sessions.delete" | "session_delete" => {
             if !identity.allows(AuthScope::Write) {
                 let _ = send_error_response(sender, &id, "FORBIDDEN", "forbidden").await;
@@ -1393,6 +1481,44 @@ fn bridge_models(config: &crate::config::Config) -> Vec<GatewayModel> {
     out.sort_by(|left, right| left.id.cmp(&right.id));
     out.dedup_by(|left, right| left.id == right.id);
     out
+}
+
+/// Tail every chat event published for the given `session_key`,
+/// regardless of which connection initiated the run. Used by
+/// `sessions.subscribe`. The task exits when the WebSocket sender
+/// returns Err (peer disconnected) or the broadcast channel closes.
+fn spawn_session_event_forwarder(
+    state: WebState,
+    sender: SharedSender,
+    session_key: String,
+) {
+    tokio::spawn(async move {
+        let mut rx = state.run_hub.session_subscribe(&session_key).await;
+        // Per-(session, connection) sequence numbers so a client can
+        // detect dropped frames after a Lagged. seq counts across
+        // runs targeting the same session — fine because clients
+        // already disambiguate by `run_id` in the payload.
+        let mut seq = 0_u64;
+        loop {
+            match rx.recv().await {
+                Ok(session_evt) => {
+                    if forward_run_event(
+                        &sender,
+                        &session_evt.run_id,
+                        &session_key,
+                        &mut seq,
+                        session_evt.event,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
 }
 
 fn spawn_chat_event_forwarder(

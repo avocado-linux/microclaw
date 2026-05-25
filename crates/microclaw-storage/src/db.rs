@@ -1075,7 +1075,14 @@ impl Database {
         });
 
         let conn = Connection::open(db_path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // WAL allows concurrent readers; busy_timeout lets writers
+        // back off and retry instead of failing immediately when
+        // another connection (e.g. `microclaw acp` + `microclaw
+        // start`, both touching scheduled_tasks/messages) holds a
+        // write lock. 5 s is generous enough for any real contention
+        // but short enough that a genuinely stuck connection still
+        // surfaces as an error.
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout = 5000;")?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS chats (
@@ -1858,6 +1865,59 @@ impl Database {
         )?;
         let tasks = stmt
             .query_map(params![chat_id], |row| {
+                Ok(ScheduledTask {
+                    id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    prompt: row.get(2)?,
+                    schedule_type: row.get(3)?,
+                    schedule_value: row.get(4)?,
+                    timezone: row.get(5)?,
+                    next_run: row.get(6)?,
+                    last_run: row.get(7)?,
+                    status: row.get(8)?,
+                    created_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tasks)
+    }
+
+    /// Cross-chat listing for the HTTP scheduler API. Optional
+    /// `statuses` filters by row.status (default: all). Optional
+    /// `chat_id` narrows to a single chat (same shape as
+    /// `get_tasks_for_chat` but exposed without the active+paused
+    /// hard-coded filter).
+    pub fn list_scheduled_tasks(
+        &self,
+        statuses: Option<&[&str]>,
+        chat_id_filter: Option<i64>,
+    ) -> Result<Vec<ScheduledTask>, MicroClawError> {
+        let mut sql = String::from(
+            "SELECT id, chat_id, prompt, schedule_type, schedule_value, timezone, next_run, last_run, status, created_at \
+             FROM scheduled_tasks WHERE 1=1",
+        );
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(cid) = chat_id_filter {
+            sql.push_str(" AND chat_id = ?");
+            params_vec.push(Box::new(cid));
+        }
+        if let Some(list) = statuses {
+            if !list.is_empty() {
+                sql.push_str(" AND status IN (");
+                for (i, s) in list.iter().enumerate() {
+                    if i > 0 { sql.push(','); }
+                    sql.push('?');
+                    params_vec.push(Box::new(s.to_string()));
+                }
+                sql.push(')');
+            }
+        }
+        sql.push_str(" ORDER BY next_run ASC, id ASC");
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let params_ref: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+        let tasks = stmt
+            .query_map(rusqlite::params_from_iter(params_ref.into_iter()), |row| {
                 Ok(ScheduledTask {
                     id: row.get(0)?,
                     chat_id: row.get(1)?,

@@ -32,17 +32,12 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
         // Run once at startup so overdue tasks are not delayed until the first tick.
         run_due_tasks(&state).await;
 
-        // Align polling to wall-clock minute boundaries for stable "every minute" behavior.
-        let now = Utc::now();
-        let secs_into_minute = now.timestamp().rem_euclid(60) as u64;
-        let nanos = now.timestamp_subsec_nanos() as u64;
-        let mut delay = Duration::from_secs(60 - secs_into_minute);
-        if secs_into_minute == 0 {
-            delay = Duration::from_secs(60);
-        }
-        delay = delay.saturating_sub(Duration::from_nanos(nanos));
-
-        let mut ticker = tokio::time::interval_at(Instant::now() + delay, Duration::from_secs(60));
+        // Poll every 5 seconds. The original cadence was 60 s aligned
+        // to wall-clock minute boundaries, which made "fire in 10 s"
+        // tasks land up to 60 s late depending on when they were
+        // created. 5 s tightens worst-case latency to ~5 s without
+        // measurably loading SQLite (one indexed query per poll).
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
         // If processing falls behind, skip missed ticks instead of burst catch-up runs.
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -141,8 +136,9 @@ async fn run_due_tasks(state: &Arc<AppState>) {
                 }
             });
 
-        // Run agent loop with the task prompt
-        let (success, result_summary) = match process_with_agent(
+        // Run the agent. The result is the agent's natural-language
+        // reply (or an Err for an internal failure).
+        let agent_result = process_with_agent(
             state,
             AgentRequestContext {
                 caller_channel: &routing.channel_name,
@@ -152,8 +148,43 @@ async fn run_due_tasks(state: &Arc<AppState>) {
             Some(&task.prompt),
             None,
         )
-        .await
-        {
+        .await;
+
+        // Publish the agent's output (or failure) onto the per-session
+        // broadcast immediately. Doing this BEFORE channel delivery
+        // is the key correctness point: if the chat's configured
+        // channel has no `send_text` impl (ACP chats are one example
+        // — they're prompt/response, not push), the older code path
+        // dropped the agent's reply on the floor and only surfaced a
+        // delivery-error to the UI. Publishing here means
+        // `sessions.subscribe` consumers always see the real
+        // response, independent of what the channel layer decides.
+        let session_key = format!("chat:{}", task.chat_id);
+        match &agent_result {
+            Ok(response) if !response.is_empty() => {
+                let _ = state
+                    .run_hub
+                    .publish_internal_run(&session_key, "scheduler".to_string(), response.clone())
+                    .await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = state
+                    .run_hub
+                    .publish_internal_run_error(
+                        &session_key,
+                        "scheduler".to_string(),
+                        format!("scheduled task #{} failed: {e}", task.id),
+                    )
+                    .await;
+            }
+        }
+
+        // Now do the side-channel delivery (telegram, etc.) for chats
+        // that have a registered push channel. Failures here are
+        // logged but don't affect what we already published to the
+        // session broadcast above.
+        let (success, result_summary) = match agent_result {
             Ok(response) => {
                 if !response.is_empty() {
                     let bot_username = state.config.bot_username_for_channel(&routing.channel_name);
@@ -165,11 +196,30 @@ async fn run_due_tasks(state: &Arc<AppState>) {
                     )
                     .await
                     {
-                        error!(
-                            "Scheduler: task #{} generated a reply but delivery failed: {}",
-                            task.id, delivery_err
-                        );
-                        (false, Some(format!("Delivery error: {delivery_err}")))
+                        // Don't escalate to error log when the chat
+                        // type simply doesn't have a push channel
+                        // (ACP, web). The agent's response has
+                        // already been published; downstream
+                        // subscribers see it. Channel delivery is a
+                        // best-effort secondary path.
+                        let msg = delivery_err.to_string();
+                        if msg.contains("is not enabled for chat") {
+                            info!(
+                                "Scheduler: task #{} reply not pushed to channel (chat_type lacks a push channel — subscribers still saw it via session broadcast)",
+                                task.id
+                            );
+                        } else {
+                            warn!(
+                                "Scheduler: task #{} generated a reply but channel delivery failed: {}",
+                                task.id, delivery_err
+                            );
+                        }
+                        let summary = if response.len() > 200 {
+                            format!("{}...", &response[..floor_char_boundary(&response, 200)])
+                        } else {
+                            response
+                        };
+                        (true, Some(summary))
                     } else {
                         let summary = if response.len() > 200 {
                             format!("{}...", &response[..floor_char_boundary(&response, 200)])

@@ -35,6 +35,7 @@ mod chat_abort;
 mod config;
 mod metrics;
 mod middleware;
+mod scheduler;
 mod sessions;
 mod skills;
 mod stream;
@@ -108,15 +109,35 @@ struct WebMetrics {
 }
 
 #[derive(Clone, Debug)]
-struct RunEvent {
-    id: u64,
-    event: String,
-    data: String,
+pub(crate) struct RunEvent {
+    pub(crate) id: u64,
+    pub(crate) event: String,
+    pub(crate) data: String,
 }
 
 #[derive(Clone, Default)]
-struct RunHub {
+pub struct RunHub {
     channels: Arc<Mutex<HashMap<String, RunChannel>>>,
+    /// Per-session broadcast fanout. Populated lazily on first
+    /// subscribe or first publish for a given `session_key`; lets
+    /// passive clients tail every run that targets a given session
+    /// without having to be the one that initiated the run. Wired
+    /// from the WebSocket `sessions.subscribe` method (see
+    /// `web/ws.rs`).
+    session_channels: Arc<Mutex<HashMap<String, broadcast::Sender<SessionRunEvent>>>>,
+    /// `run_id` → `session_key` so `publish()` can look up which
+    /// session a given run belongs to and fan out to subscribers.
+    /// Populated at `create()` time when a session_key is supplied.
+    run_to_session: Arc<Mutex<HashMap<String, String>>>,
+}
+
+/// Event broadcast to per-session subscribers. Carries the underlying
+/// `RunEvent` plus the `run_id` it came from so a subscriber that
+/// tails several runs in parallel can disambiguate.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionRunEvent {
+    run_id: String,
+    event: RunEvent,
 }
 
 #[derive(Clone, Default)]
@@ -206,46 +227,149 @@ enum RunLookupError {
 }
 
 impl RunHub {
+    /// Create a per-run channel. Backwards-compatible wrapper that
+    /// associates no session — callers that already know which
+    /// session a run belongs to should use [`create_for_session`].
     async fn create(&self, run_id: &str, owner_actor: String) {
+        self.create_for_session(run_id, owner_actor, None).await;
+    }
+
+    /// Create a per-run channel and record its association to
+    /// `session_key`. The mapping lets [`publish`] also fan out
+    /// events to per-session subscribers wired via
+    /// [`session_subscribe`].
+    async fn create_for_session(
+        &self,
+        run_id: &str,
+        owner_actor: String,
+        session_key: Option<String>,
+    ) {
         let (tx, _) = broadcast::channel(512);
-        let mut guard = self.channels.lock().await;
-        guard.insert(
-            run_id.to_string(),
-            RunChannel {
-                sender: tx,
-                history: VecDeque::new(),
-                next_id: 1,
-                done: false,
-                aborted: false,
-                owner_actor,
-            },
-        );
+        {
+            let mut guard = self.channels.lock().await;
+            guard.insert(
+                run_id.to_string(),
+                RunChannel {
+                    sender: tx,
+                    history: VecDeque::new(),
+                    next_id: 1,
+                    done: false,
+                    aborted: false,
+                    owner_actor,
+                },
+            );
+        }
+        if let Some(key) = session_key {
+            let mut map = self.run_to_session.lock().await;
+            map.insert(run_id.to_string(), key);
+        }
     }
 
     async fn publish(&self, run_id: &str, event: &str, data: String, history_limit: usize) {
-        let mut guard = self.channels.lock().await;
-        let Some(channel) = guard.get_mut(run_id) else {
-            return;
-        };
+        let evt;
+        {
+            let mut guard = self.channels.lock().await;
+            let Some(channel) = guard.get_mut(run_id) else {
+                return;
+            };
 
-        let evt = RunEvent {
-            id: channel.next_id,
-            event: event.to_string(),
-            data,
+            evt = RunEvent {
+                id: channel.next_id,
+                event: event.to_string(),
+                data,
+            };
+            channel.next_id = channel.next_id.saturating_add(1);
+            if channel.history.len() >= history_limit {
+                let _ = channel.history.pop_front();
+            }
+            channel.history.push_back(evt.clone());
+            if evt.event == "done" || evt.event == "error" {
+                channel.done = true;
+            }
+            if evt.event == "aborted" {
+                channel.done = true;
+                channel.aborted = true;
+            }
+            let _ = channel.sender.send(evt.clone());
+        }
+
+        // Also fan out to per-session subscribers (sessions.subscribe).
+        // Wrapped in its own scope so the run-channel lock above is
+        // already released; subscribers' channels live in a sibling
+        // map.
+        let session_key = {
+            let map = self.run_to_session.lock().await;
+            map.get(run_id).cloned()
         };
-        channel.next_id = channel.next_id.saturating_add(1);
-        if channel.history.len() >= history_limit {
-            let _ = channel.history.pop_front();
+        if let Some(key) = session_key {
+            let mut chans = self.session_channels.lock().await;
+            if let Some(sender) = chans.get(&key) {
+                // Drop dead channels (no live subscribers) so the map
+                // doesn't grow forever; we just lazy-recreate on next
+                // subscribe.
+                if sender.receiver_count() == 0 {
+                    chans.remove(&key);
+                } else {
+                    let _ = sender.send(SessionRunEvent {
+                        run_id: run_id.to_string(),
+                        event: evt,
+                    });
+                }
+            }
         }
-        channel.history.push_back(evt.clone());
-        if evt.event == "done" || evt.event == "error" {
-            channel.done = true;
-        }
-        if evt.event == "aborted" {
-            channel.done = true;
-            channel.aborted = true;
-        }
-        let _ = channel.sender.send(evt);
+    }
+
+    /// One-shot helper for non-web publishers (the scheduler, hooks,
+    /// any future internal turn driver). Allocates a fresh `run_id`,
+    /// associates it with `session_key`, publishes a single `done`
+    /// event carrying `response_text`, then lets the channel age out
+    /// via the normal `remove_later` path so the history is briefly
+    /// available for late-joining replay subscribers.
+    pub async fn publish_internal_run(
+        &self,
+        session_key: &str,
+        owner_actor: String,
+        response_text: String,
+    ) -> String {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.create_for_session(&run_id, owner_actor, Some(session_key.to_string()))
+            .await;
+        let data = serde_json::json!({ "response": response_text }).to_string();
+        // 512-entry history limit matches what stream.rs uses for
+        // user-initiated runs; keeps the channels small.
+        self.publish(&run_id, "done", data, 512).await;
+        self.remove_later(run_id.clone(), 60).await;
+        run_id
+    }
+
+    /// Same as `publish_internal_run` but for the failure path —
+    /// publishes a single `error` event so subscribers render it as
+    /// `state: "error"`.
+    pub async fn publish_internal_run_error(
+        &self,
+        session_key: &str,
+        owner_actor: String,
+        error_text: String,
+    ) -> String {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.create_for_session(&run_id, owner_actor, Some(session_key.to_string()))
+            .await;
+        let data = serde_json::json!({ "error": error_text }).to_string();
+        self.publish(&run_id, "error", data, 512).await;
+        self.remove_later(run_id.clone(), 60).await;
+        run_id
+    }
+
+    /// Subscribe to every event published for any run whose
+    /// `session_key` matches. The receiver lags-then-loses if the
+    /// subscriber is slow (capacity 512); we accept that vs. growing
+    /// memory unbounded.
+    async fn session_subscribe(&self, session_key: &str) -> broadcast::Receiver<SessionRunEvent> {
+        let mut chans = self.session_channels.lock().await;
+        let sender = chans
+            .entry(session_key.to_string())
+            .or_insert_with(|| broadcast::channel(512).0);
+        sender.subscribe()
     }
 
     async fn subscribe_with_replay(
@@ -309,6 +433,17 @@ impl RunHub {
 
     async fn remove_later(&self, run_id: String, after_seconds: u64) {
         let channels = self.channels.clone();
+        let run_to_session = self.run_to_session.clone();
+        let run_id_for_map = run_id.clone();
+        // Also drop the run_id → session_key mapping after the same
+        // delay so it doesn't grow unboundedly with one entry per
+        // historical run.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(after_seconds)).await;
+            let mut map = run_to_session.lock().await;
+            map.remove(&run_id_for_map);
+        });
+        let channels = channels.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(after_seconds)).await;
             let mut guard = channels.lock().await;
@@ -1921,8 +2056,12 @@ pub async fn start_web_server(state: Arc<AppState>) {
     };
     let web_state = WebState {
         bootstrap_token: Arc::new(Mutex::new(bootstrap_token)),
+        // Share the run hub with AppState so non-web publishers
+        // (the scheduler, hooks, internal turn drivers) push into
+        // the same per-session broadcast that the WS
+        // `sessions.subscribe` consumers tail.
+        run_hub: state.run_hub.clone(),
         app_state: state.clone(),
-        run_hub: RunHub::default(),
         session_hub: SessionHub::default(),
         request_hub: RequestHub::default(),
         auth_hub: AuthHub::default(),
@@ -2066,6 +2205,15 @@ fn build_router(web_state: WebState) -> Router {
         .route("/api/skills", get(skills::api_list_skills))
         .route("/api/skills/:name/enable", post(skills::api_enable_skill))
         .route("/api/skills/:name/disable", post(skills::api_disable_skill))
+        // Scheduler HTTP surface — gives external UIs a way to list /
+        // cancel / pause / resume / delete background tasks without
+        // round-tripping a chat through the agent's tool calls.
+        .route("/api/scheduler/tasks", get(scheduler::api_list_tasks))
+        .route("/api/scheduler/tasks/:id", get(scheduler::api_get_task)
+            .delete(scheduler::api_delete_task))
+        .route("/api/scheduler/tasks/:id/cancel", post(scheduler::api_cancel_task))
+        .route("/api/scheduler/tasks/:id/pause", post(scheduler::api_pause_task))
+        .route("/api/scheduler/tasks/:id/resume", post(scheduler::api_resume_task))
         .with_state(web_state)
 }
 
@@ -2342,6 +2490,7 @@ mod tests {
             metric_exporter: None,
             trace_exporter: None,
             log_exporter: None,
+            run_hub: RunHub::default(),
         };
         Arc::new(state)
     }

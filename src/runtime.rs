@@ -77,6 +77,13 @@ pub struct AppState {
     pub metric_exporter: Option<Arc<OtlpMetricExporter>>,
     pub trace_exporter: Option<Arc<OtlpTraceExporter>>,
     pub log_exporter: Option<Arc<OtlpLogExporter>>,
+    /// Run-event hub shared with the web layer. Living on AppState
+    /// (instead of WebState) lets non-web publishers — the scheduler,
+    /// hooks, any future internal turn driver — fan their chat output
+    /// into the same per-session broadcast that the WS
+    /// `sessions.subscribe` consumers tail. Without this, scheduler
+    /// task output never reaches passive subscribers.
+    pub run_hub: crate::web::RunHub,
 }
 
 fn prepare_channel_runtimes<T, Build, Register, ModelOverride>(
@@ -507,6 +514,7 @@ pub async fn run(
         metric_exporter,
         trace_exporter,
         log_exporter,
+        run_hub: crate::web::RunHub::default(),
     });
 
     if let Err(err) = state.memory_backend.run_startup_health_check().await {
