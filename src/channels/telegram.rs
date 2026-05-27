@@ -920,6 +920,7 @@ async fn handle_message(
             content: stored_content,
             is_from_bot: false,
             timestamp: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
         };
         let _ = call_blocking(state.db.clone(), move |db| db.store_message_if_new(&stored)).await;
         return Ok(());
@@ -974,6 +975,7 @@ async fn handle_message(
         content: stored_content.clone(),
         is_from_bot: false,
         timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     let inserted = call_blocking(state.db.clone(), move |db| db.store_message_if_new(&stored))
         .await
@@ -1048,6 +1050,7 @@ async fn handle_message(
                     content: route_ack,
                     is_from_bot: true,
                     timestamp: chrono::Utc::now().to_rfc3339(),
+                    ..Default::default()
                 };
                 let _ = call_blocking(state.db.clone(), move |db| db.store_message(&bot_msg)).await;
                 return Ok(());
@@ -1181,6 +1184,7 @@ async fn handle_message(
                             content: response.clone(),
                             is_from_bot: true,
                             timestamp: chrono::Utc::now().to_rfc3339(),
+                            ..Default::default()
                         };
                         let _ =
                             call_blocking(state.db.clone(), move |db| db.store_message(&bot_msg))
@@ -1226,6 +1230,7 @@ async fn handle_message(
                         content: response,
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ =
                         call_blocking(state.db.clone(), move |db| db.store_message(&bot_msg)).await;
@@ -1239,6 +1244,7 @@ async fn handle_message(
                         content: fallback,
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ =
                         call_blocking(state.db.clone(), move |db| db.store_message(&bot_msg)).await;
@@ -1758,6 +1764,7 @@ mod tests {
             content: content.into(),
             is_from_bot: is_bot,
             timestamp: ts.into(),
+            ..Default::default()
         }
     }
 

@@ -406,6 +406,7 @@ async fn qq_webhook_handler(
         content: text.to_string(),
         is_from_bot: false,
         timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     let inserted = call_blocking(app_state.db.clone(), move |db| {
         db.store_message_if_new(&stored)
@@ -465,6 +466,7 @@ async fn qq_webhook_handler(
                     content: response,
                     is_from_bot: true,
                     timestamp: chrono::Utc::now().to_rfc3339(),
+                    ..Default::default()
                 };
                 let _ =
                     call_blocking(app_state.db.clone(), move |db| db.store_message(&bot_msg)).await;

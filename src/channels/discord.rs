@@ -531,6 +531,7 @@ impl EventHandler for Handler {
             content: text.clone(),
             is_from_bot: false,
             timestamp: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
         };
         let inserted = call_blocking(self.app_state.db.clone(), move |db| {
             db.store_message_if_new(&stored)
@@ -610,6 +611,7 @@ impl EventHandler for Handler {
                         content: route_ack,
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ = call_blocking(self.app_state.db.clone(), move |db| {
                         db.store_message(&bot_msg)
@@ -722,6 +724,7 @@ impl EventHandler for Handler {
                         content: response,
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ = call_blocking(self.app_state.db.clone(), move |db| {
                         db.store_message(&bot_msg)
@@ -738,6 +741,7 @@ impl EventHandler for Handler {
                         content: fallback,
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ = call_blocking(self.app_state.db.clone(), move |db| {
                         db.store_message(&bot_msg)

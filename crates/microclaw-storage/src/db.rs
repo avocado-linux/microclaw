@@ -39,6 +39,43 @@ pub struct StoredMessage {
     pub content: String,
     pub is_from_bot: bool,
     pub timestamp: String,
+    /// Discriminator added in schema v26. `"message"` for the normal
+    /// case (default; what existing rows decode to); `"scheduled_reply"`
+    /// for background-task replies persisted by the scheduler. Clients
+    /// can render alternate kinds inline with the message stream
+    /// without losing them on history reload.
+    pub kind: String,
+    /// Optional JSON blob attached to the message. For
+    /// `kind = "scheduled_reply"` this carries
+    /// `{ "task_id": <i64>, "source": "scheduler" }` so the UI can
+    /// link the reply back to the agent bubble that scheduled it.
+    pub metadata_json: Option<String>,
+}
+
+impl StoredMessage {
+    /// Default kind used when serializers or older callers don't care
+    /// about the discriminator. Lets us keep `MessageKind`-aware
+    /// constructors compact at the call site.
+    pub const KIND_MESSAGE: &'static str = "message";
+    pub const KIND_SCHEDULED_REPLY: &'static str = "scheduled_reply";
+}
+
+impl Default for StoredMessage {
+    /// Default with `kind = "message"` and no metadata. Lets existing
+    /// callers stay terse via `..Default::default()` without naming
+    /// the new schema-v26 fields when they don't need to set them.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            chat_id: 0,
+            sender_name: String::new(),
+            content: String::new(),
+            is_from_bot: false,
+            timestamp: String::new(),
+            kind: Self::KIND_MESSAGE.to_string(),
+            metadata_json: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -234,7 +271,7 @@ pub struct AuditLogRecord {
 pub type SessionMetaRow = (String, String, Option<String>, Option<i64>);
 pub type SessionTreeRow = (i64, Option<String>, Option<i64>, String);
 
-const SCHEMA_VERSION_CURRENT: i64 = 25;
+const SCHEMA_VERSION_CURRENT: i64 = 26;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -1049,6 +1086,29 @@ fn apply_schema_migrations(conn: &Connection) -> Result<(), MicroClawError> {
         set_schema_version(conn, 25)?;
         version = 25;
     }
+    if version < 26 {
+        // Per-message kind + structured metadata. Lets the scheduler
+        // persist its replies into the originating chat's history as
+        // `kind = 'scheduled_reply'` with `metadata_json` carrying
+        // `{ task_id, source }` — so a desktop reload rehydrates them
+        // via /api/history without a client-side overlay. Existing rows
+        // get `kind = 'message'` implicitly (DEFAULT 'message'); the
+        // legacy reader path treats NULL kind as 'message' too.
+        if !table_has_column(conn, "messages", "kind")? {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'message'",
+                [],
+            )?;
+        }
+        if !table_has_column(conn, "messages", "metadata_json")? {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN metadata_json TEXT",
+                [],
+            )?;
+        }
+        set_schema_version(conn, 26)?;
+        version = 26;
+    }
     if version != SCHEMA_VERSION_CURRENT {
         set_schema_version(conn, SCHEMA_VERSION_CURRENT)?;
     }
@@ -1101,6 +1161,14 @@ impl Database {
                 content TEXT NOT NULL,
                 is_from_bot INTEGER NOT NULL DEFAULT 0,
                 timestamp TEXT NOT NULL,
+                -- `kind` and `metadata_json` added in schema v26 so the
+                -- scheduler can persist its replies inline. `kind`
+                -- defaults to 'message' for regular chat; 'scheduled_reply'
+                -- tags background-task replies. `metadata_json` is a free-
+                -- form JSON blob — currently { task_id, source } for
+                -- scheduled_reply rows.
+                kind TEXT NOT NULL DEFAULT 'message',
+                metadata_json TEXT,
                 PRIMARY KEY (id, chat_id)
             );
 
@@ -1420,8 +1488,9 @@ impl Database {
     pub fn store_message(&self, msg: &StoredMessage) -> Result<(), MicroClawError> {
         let conn = self.lock_conn();
         conn.execute(
-            "INSERT OR REPLACE INTO messages (id, chat_id, sender_name, content, is_from_bot, timestamp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO messages
+                 (id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 msg.id,
                 msg.chat_id,
@@ -1429,6 +1498,8 @@ impl Database {
                 msg.content,
                 msg.is_from_bot as i32,
                 msg.timestamp,
+                msg.kind,
+                msg.metadata_json,
             ],
         )?;
         Ok(())
@@ -1437,8 +1508,9 @@ impl Database {
     pub fn store_message_if_new(&self, msg: &StoredMessage) -> Result<bool, MicroClawError> {
         let conn = self.lock_conn();
         let affected = conn.execute(
-            "INSERT OR IGNORE INTO messages (id, chat_id, sender_name, content, is_from_bot, timestamp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR IGNORE INTO messages
+                 (id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 msg.id,
                 msg.chat_id,
@@ -1446,6 +1518,8 @@ impl Database {
                 msg.content,
                 msg.is_from_bot as i32,
                 msg.timestamp,
+                msg.kind,
+                msg.metadata_json,
             ],
         )?;
         Ok(affected > 0)
@@ -1471,7 +1545,7 @@ impl Database {
     ) -> Result<Vec<StoredMessage>, MicroClawError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp
+            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json
              FROM messages
              WHERE chat_id = ?1
              ORDER BY timestamp DESC
@@ -1487,6 +1561,9 @@ impl Database {
                     content: row.get(3)?,
                     is_from_bot: row.get::<_, i32>(4)? != 0,
                     timestamp: row.get(5)?,
+                    kind: row.get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| StoredMessage::KIND_MESSAGE.to_string()),
+                    metadata_json: row.get::<_, Option<String>>(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1500,7 +1577,7 @@ impl Database {
     pub fn get_all_messages(&self, chat_id: i64) -> Result<Vec<StoredMessage>, MicroClawError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp
+            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json
              FROM messages
              WHERE chat_id = ?1
              ORDER BY timestamp ASC",
@@ -1514,6 +1591,9 @@ impl Database {
                     content: row.get(3)?,
                     is_from_bot: row.get::<_, i32>(4)? != 0,
                     timestamp: row.get(5)?,
+                    kind: row.get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| StoredMessage::KIND_MESSAGE.to_string()),
+                    metadata_json: row.get::<_, Option<String>>(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1684,7 +1764,7 @@ impl Database {
 
         let mut messages = if let Some(ts) = last_bot_ts {
             let mut stmt = conn.prepare(
-                "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp
+                "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json
                  FROM messages
                  WHERE chat_id = ?1 AND timestamp >= ?2
                  ORDER BY timestamp DESC
@@ -1699,13 +1779,16 @@ impl Database {
                         content: row.get(3)?,
                         is_from_bot: row.get::<_, i32>(4)? != 0,
                         timestamp: row.get(5)?,
+                        kind: row.get::<_, Option<String>>(6)?
+                            .unwrap_or_else(|| StoredMessage::KIND_MESSAGE.to_string()),
+                        metadata_json: row.get::<_, Option<String>>(7)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp
+                "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json
                  FROM messages
                  WHERE chat_id = ?1
                  ORDER BY timestamp DESC
@@ -1720,6 +1803,9 @@ impl Database {
                         content: row.get(3)?,
                         is_from_bot: row.get::<_, i32>(4)? != 0,
                         timestamp: row.get(5)?,
+                        kind: row.get::<_, Option<String>>(6)?
+                            .unwrap_or_else(|| StoredMessage::KIND_MESSAGE.to_string()),
+                        metadata_json: row.get::<_, Option<String>>(7)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -3163,7 +3249,7 @@ impl Database {
     ) -> Result<Vec<StoredMessage>, MicroClawError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp
+            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json
              FROM messages
              WHERE chat_id = ?1 AND timestamp > ?2 AND is_from_bot = 0
              ORDER BY timestamp ASC",
@@ -3177,6 +3263,9 @@ impl Database {
                     content: row.get(3)?,
                     is_from_bot: row.get::<_, i32>(4)? != 0,
                     timestamp: row.get(5)?,
+                    kind: row.get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| StoredMessage::KIND_MESSAGE.to_string()),
+                    metadata_json: row.get::<_, Option<String>>(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3191,7 +3280,7 @@ impl Database {
     ) -> Result<Vec<StoredMessage>, MicroClawError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp
+            "SELECT id, chat_id, sender_name, content, is_from_bot, timestamp, kind, metadata_json
              FROM messages
              WHERE chat_id = ?1 AND timestamp > ?2
              ORDER BY timestamp ASC
@@ -3206,6 +3295,9 @@ impl Database {
                     content: row.get(3)?,
                     is_from_bot: row.get::<_, i32>(4)? != 0,
                     timestamp: row.get(5)?,
+                    kind: row.get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| StoredMessage::KIND_MESSAGE.to_string()),
+                    metadata_json: row.get::<_, Option<String>>(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3234,7 +3326,7 @@ impl Database {
         let conn = self.lock_conn();
 
         let mut sql = String::from(
-            "SELECT m.id, m.chat_id, m.sender_name, m.content, m.is_from_bot, m.timestamp
+            "SELECT m.id, m.chat_id, m.sender_name, m.content, m.is_from_bot, m.timestamp, m.kind, m.metadata_json
              FROM messages_fts f
              JOIN messages m ON m.id = f.message_id AND m.chat_id = f.chat_id
              WHERE f.content MATCH ?1",
@@ -3267,6 +3359,9 @@ impl Database {
                         content: row.get(3)?,
                         is_from_bot: row.get::<_, i32>(4)? != 0,
                         timestamp: row.get(5)?,
+                        kind: row.get::<_, Option<String>>(6)?
+                            .unwrap_or_else(|| StoredMessage::KIND_MESSAGE.to_string()),
+                        metadata_json: row.get::<_, Option<String>>(7)?,
                     })
                 },
             )?

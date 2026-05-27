@@ -50,6 +50,13 @@ pub(super) async fn api_history(
             content: m.content,
             is_from_bot: m.is_from_bot,
             timestamp: m.timestamp,
+            kind: m.kind,
+            // Parse the persisted metadata JSON into a Value so the
+            // client sees structured fields instead of a quoted
+            // string. Unparseable / NULL → omitted from the response.
+            metadata: m.metadata_json.as_deref().and_then(|s| {
+                serde_json::from_str::<serde_json::Value>(s).ok()
+            }),
         })
         .collect();
 
@@ -240,6 +247,7 @@ pub(super) async fn api_sessions_fork(
             content: msg.content,
             is_from_bot: msg.is_from_bot,
             timestamp: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
         };
         call_blocking(state.app_state.db.clone(), move |db| {
             db.store_message(&copied)

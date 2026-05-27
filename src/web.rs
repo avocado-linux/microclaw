@@ -884,6 +884,18 @@ struct HistoryItem {
     content: String,
     is_from_bot: bool,
     timestamp: String,
+    /// Per-message discriminator (schema v26). `"message"` for the
+    /// normal case; `"scheduled_reply"` for background-task replies
+    /// persisted inline by the scheduler. Always present so clients
+    /// can branch without an `Option` default.
+    kind: String,
+    /// Free-form JSON blob attached to the message (schema v26).
+    /// For `kind = "scheduled_reply"` this carries
+    /// `{ task_id, source }` so the desktop can link the reply back
+    /// to the agent bubble that scheduled it. `null` for normal
+    /// messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1507,6 +1519,7 @@ async fn enqueue_hook_message(
         content: message.to_string(),
         is_from_bot: false,
         timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     call_blocking(state.app_state.db.clone(), move |db| {
         db.store_message(&user_msg)
@@ -1915,6 +1928,7 @@ async fn send_and_store_response_with_events(
         content: text,
         is_from_bot: false,
         timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     call_blocking(state.app_state.db.clone(), move |db| {
         db.store_message(&user_msg)
@@ -3449,6 +3463,7 @@ mod tests {
                 content: "hello".to_string(),
                 is_from_bot: false,
                 timestamp: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
             })?;
             Ok(())
         })
@@ -4091,6 +4106,7 @@ mod tests {
                 content: "hello".into(),
                 is_from_bot: false,
                 timestamp: "2024-01-01T00:00:01Z".into(),
+                ..Default::default()
             })?;
             d.create_scheduled_task(
                 4242,

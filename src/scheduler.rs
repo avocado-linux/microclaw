@@ -166,6 +166,45 @@ async fn run_due_tasks(state: &Arc<AppState>) {
                     .run_hub
                     .publish_internal_run(&session_key, "scheduler".to_string(), response.clone())
                     .await;
+                // Persist the reply into the originating chat's
+                // history so a desktop reload includes it instead of
+                // relying on a transient WS-event overlay. Schema v26
+                // discriminates these via `kind = "scheduled_reply"`
+                // and stashes `{ task_id, source }` in metadata so the
+                // client can link the reply to the agent bubble that
+                // scheduled it.
+                let db_for_persist = state.db.clone();
+                let task_id = task.id;
+                let chat_id = task.chat_id;
+                let bot_username = state
+                    .config
+                    .bot_username_for_channel(&routing.channel_name);
+                let response_owned = response.clone();
+                let persist_outcome = call_blocking(db_for_persist, move |d| {
+                    let metadata = serde_json::json!({
+                        "task_id": task_id,
+                        "source": "scheduler",
+                    });
+                    let msg = microclaw_storage::db::StoredMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        chat_id,
+                        sender_name: bot_username,
+                        content: response_owned,
+                        is_from_bot: true,
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        kind: microclaw_storage::db::StoredMessage::KIND_SCHEDULED_REPLY
+                            .to_string(),
+                        metadata_json: Some(metadata.to_string()),
+                    };
+                    d.store_message(&msg)
+                })
+                .await;
+                if let Err(e) = persist_outcome {
+                    warn!(
+                        "Scheduler: persist scheduled_reply for task #{} into chat #{} failed: {}",
+                        task.id, task.chat_id, e
+                    );
+                }
             }
             Ok(_) => {}
             Err(e) => {

@@ -209,6 +209,7 @@ impl MicroClawAcpAgent {
             content,
             is_from_bot,
             timestamp: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
         };
         call_blocking(self.app_state.db.clone(), move |db| {
             db.store_message(&message)

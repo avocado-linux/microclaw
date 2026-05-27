@@ -1688,6 +1688,7 @@ async fn try_send_feishu_reaction_token(
         content: format!("[reaction] {}", reaction_token),
         is_from_bot: true,
         timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     let _ = call_blocking(ctx.app_state.db.clone(), move |db| {
         db.store_message(&bot_msg)
@@ -2783,6 +2784,7 @@ async fn handle_feishu_message(
         content: inbound_text.clone(),
         is_from_bot: false,
         timestamp: chrono::Utc::now().to_rfc3339(),
+        ..Default::default()
     };
     let inserted = call_blocking(app_state.db.clone(), move |db| {
         db.store_message_if_new(&stored)
@@ -3118,6 +3120,7 @@ async fn handle_feishu_message(
                                 content: outbound,
                                 is_from_bot: true,
                                 timestamp: chrono::Utc::now().to_rfc3339(),
+                                ..Default::default()
                             };
                             let _ = call_blocking(app_state.db.clone(), move |db| {
                                 db.store_message(&bot_msg)
@@ -3166,6 +3169,7 @@ async fn handle_feishu_message(
                         content: outbound,
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ =
                         call_blocking(app_state.db.clone(), move |db| db.store_message(&bot_msg))
@@ -3195,6 +3199,7 @@ async fn handle_feishu_message(
                         content: fallback.to_string(),
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ =
                         call_blocking(app_state.db.clone(), move |db| db.store_message(&bot_msg))
@@ -3354,6 +3359,7 @@ async fn handle_feishu_message(
                                 content: outbound,
                                 is_from_bot: true,
                                 timestamp: chrono::Utc::now().to_rfc3339(),
+                                ..Default::default()
                             };
                             let _ = call_blocking(app_state.db.clone(), move |db| {
                                 db.store_message(&bot_msg)
@@ -3402,6 +3408,7 @@ async fn handle_feishu_message(
                         content: outbound,
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ =
                         call_blocking(app_state.db.clone(), move |db| db.store_message(&bot_msg))
@@ -3431,6 +3438,7 @@ async fn handle_feishu_message(
                         content: fallback.to_string(),
                         is_from_bot: true,
                         timestamp: chrono::Utc::now().to_rfc3339(),
+                        ..Default::default()
                     };
                     let _ =
                         call_blocking(app_state.db.clone(), move |db| db.store_message(&bot_msg))
