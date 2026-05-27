@@ -126,6 +126,12 @@ fn default_anthropic_prompt_cache_enabled() -> bool {
 fn default_anthropic_prompt_cache_ttl() -> String {
     "5m".to_string()
 }
+fn default_anthropic_thinking_enabled() -> bool {
+    false
+}
+fn default_anthropic_thinking_budget_tokens() -> u32 {
+    4096
+}
 fn default_checkpoints_enabled() -> bool {
     false
 }
@@ -929,6 +935,18 @@ pub struct Config {
     /// "1h" requires extended-cache opt-in on the API key.
     #[serde(default = "default_anthropic_prompt_cache_ttl")]
     pub anthropic_prompt_cache_ttl: String,
+    /// Enable Anthropic extended thinking. When on, the request body
+    /// carries `thinking: { type: "enabled", budget_tokens: N }` and
+    /// `thinking_delta` events stream through the reasoning channel
+    /// so UIs can render them in a collapsed "thinking" disclosure.
+    /// Anthropic-only; requires a model that supports thinking
+    /// (claude-sonnet-4+ / claude-opus-4+). Off by default.
+    #[serde(default = "default_anthropic_thinking_enabled")]
+    pub anthropic_thinking_enabled: bool,
+    /// Token budget for Anthropic extended thinking. Must be less than
+    /// `max_tokens`. Default 4096.
+    #[serde(default = "default_anthropic_thinking_budget_tokens")]
+    pub anthropic_thinking_budget_tokens: u32,
     /// Enable transparent filesystem checkpoints via a shadow git repo.
     /// When on, microclaw snapshots each chat's working directory at the
     /// start of every agent turn so users can `/rewind` to a prior state.
@@ -1579,6 +1597,8 @@ impl Config {
             tool_repeat_limit: 3,
             anthropic_prompt_cache_enabled: true,
             anthropic_prompt_cache_ttl: "5m".into(),
+            anthropic_thinking_enabled: false,
+            anthropic_thinking_budget_tokens: 4096,
             checkpoints_enabled: false,
             skill_archive_after_days: 30,
             skills_catalog_top_k: 3,

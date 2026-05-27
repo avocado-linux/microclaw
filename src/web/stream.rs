@@ -192,6 +192,21 @@ async fn start_stream_run_internal(
                                 )
                                 .await;
                         }
+                        AgentEvent::ThoughtDelta { delta } => {
+                            // Stream extended-thinking chunks on a separate
+                            // event name so SSE consumers can render them in
+                            // a "thinking" disclosure. Not added to the
+                            // abort buffer — reasoning isn't part of the
+                            // user-visible reply we replay on abort.
+                            run_hub
+                                .publish(
+                                    &run_id_for_events,
+                                    "thought_delta",
+                                    json!({"delta": delta}).to_string(),
+                                    run_history_limit,
+                                )
+                                .await;
+                        }
                         AgentEvent::ToolWaveStart { .. } => {}
                         AgentEvent::ToolWaveComplete { .. } => {}
                         AgentEvent::FinalResponse { .. } => {}

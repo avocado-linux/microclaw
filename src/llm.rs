@@ -222,6 +222,7 @@ pub trait LlmProvider: Send + Sync {
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
         text_tx: Option<&UnboundedSender<String>>,
+        _reasoning_tx: Option<&UnboundedSender<String>>,
     ) -> Result<MessagesResponse, MicroClawError> {
         let response = self.send_message(system, messages, tools).await?;
         if let Some(tx) = text_tx {
@@ -240,9 +241,10 @@ pub trait LlmProvider: Send + Sync {
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
         text_tx: Option<&UnboundedSender<String>>,
+        reasoning_tx: Option<&UnboundedSender<String>>,
         _model_override: Option<&str>,
     ) -> Result<MessagesResponse, MicroClawError> {
-        self.send_message_stream(system, messages, tools, text_tx)
+        self.send_message_stream(system, messages, tools, text_tx, reasoning_tx)
             .await
     }
 }
@@ -266,6 +268,8 @@ pub struct AnthropicProvider {
     base_url: String,
     prompt_cache_enabled: bool,
     prompt_cache_ttl: String,
+    thinking_enabled: bool,
+    thinking_budget_tokens: u32,
 }
 
 impl AnthropicProvider {
@@ -278,6 +282,8 @@ impl AnthropicProvider {
             base_url: resolve_anthropic_messages_url(config.llm_base_url.as_deref().unwrap_or("")),
             prompt_cache_enabled: config.anthropic_prompt_cache_enabled,
             prompt_cache_ttl: config.anthropic_prompt_cache_ttl.clone(),
+            thinking_enabled: config.anthropic_thinking_enabled,
+            thinking_budget_tokens: config.anthropic_thinking_budget_tokens,
         }
     }
 
@@ -293,6 +299,23 @@ impl AnthropicProvider {
         if self.prompt_cache_enabled {
             crate::prompt_cache::apply_anthropic_prompt_cache(&mut body, &self.prompt_cache_ttl);
         }
+        if self.thinking_enabled {
+            // Anthropic extended thinking. Constraints: budget_tokens
+            // < max_tokens; tool_choice must be unset (we never set it);
+            // temperature must be 1 or unset (we don't set it).
+            // We clamp budget defensively so an oversized config value
+            // doesn't trip the API.
+            let budget = self.thinking_budget_tokens.min(request.max_tokens.saturating_sub(1)).max(1024);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "thinking".to_string(),
+                    serde_json::json!({
+                        "type": "enabled",
+                        "budget_tokens": budget,
+                    }),
+                );
+            }
+        }
         Ok(body)
     }
 
@@ -300,6 +323,7 @@ impl AnthropicProvider {
         &self,
         request: &MessagesRequest,
         text_tx: Option<&UnboundedSender<String>>,
+        reasoning_tx: Option<&UnboundedSender<String>>,
     ) -> Result<MessagesResponse, MicroClawError> {
         let mut streamed_request = request.clone();
         streamed_request.stream = Some(true);
@@ -357,6 +381,7 @@ impl AnthropicProvider {
                 process_anthropic_stream_event(
                     &data,
                     text_tx,
+                    reasoning_tx,
                     &mut stop_reason,
                     &mut usage,
                     &mut text_blocks,
@@ -372,6 +397,7 @@ impl AnthropicProvider {
             process_anthropic_stream_event(
                 &data,
                 text_tx,
+                reasoning_tx,
                 &mut stop_reason,
                 &mut usage,
                 &mut text_blocks,
@@ -436,6 +462,7 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
 fn process_anthropic_stream_event(
     data: &str,
     text_tx: Option<&UnboundedSender<String>>,
+    reasoning_tx: Option<&UnboundedSender<String>>,
     stop_reason: &mut Option<String>,
     usage: &mut Option<Usage>,
     text_blocks: &mut std::collections::HashMap<usize, String>,
@@ -538,6 +565,23 @@ fn process_anthropic_stream_event(
                             .push_str(piece);
                     }
                 }
+                // Anthropic extended-thinking. The `thinking_delta` carries
+                // the reasoning text in chunks; `signature_delta` carries
+                // the cryptographic signature (we don't need to forward
+                // that — Anthropic uses it for verification in follow-up
+                // turns, and we currently don't replay thinking blocks).
+                Some("thinking_delta") => {
+                    let piece = delta
+                        .get("thinking")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or_default();
+                    if !piece.is_empty() {
+                        if let Some(tx) = reasoning_tx {
+                            let _ = tx.send(piece.to_string());
+                        }
+                    }
+                }
+                Some("signature_delta") => {}
                 _ => {}
             }
         }
@@ -565,6 +609,7 @@ fn process_anthropic_stream_event(
 fn process_openai_stream_event(
     data: &str,
     text_tx: Option<&UnboundedSender<String>>,
+    reasoning_tx: Option<&UnboundedSender<String>>,
     text: &mut String,
     reasoning_text: &mut String,
     stop_reason: &mut Option<String>,
@@ -618,6 +663,9 @@ fn process_openai_stream_event(
                 debug!("AI started generating thinking/thought");
             }
             reasoning_text.push_str(&piece);
+            if let Some(tx) = reasoning_tx {
+                let _ = tx.send(piece);
+            }
         }
     }
 
@@ -631,6 +679,9 @@ fn process_openai_stream_event(
                 debug!("AI started generating reasoning_content");
             }
             reasoning_text.push_str(&piece);
+            if let Some(tx) = reasoning_tx {
+                let _ = tx.send(piece);
+            }
         }
     }
 
@@ -1023,8 +1074,9 @@ impl LlmProvider for AnthropicProvider {
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
         text_tx: Option<&UnboundedSender<String>>,
+        reasoning_tx: Option<&UnboundedSender<String>>,
     ) -> Result<MessagesResponse, MicroClawError> {
-        self.send_message_stream_with_model(system, messages, tools, text_tx, None)
+        self.send_message_stream_with_model(system, messages, tools, text_tx, reasoning_tx, None)
             .await
     }
 
@@ -1034,6 +1086,7 @@ impl LlmProvider for AnthropicProvider {
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
         text_tx: Option<&UnboundedSender<String>>,
+        reasoning_tx: Option<&UnboundedSender<String>>,
         model_override: Option<&str>,
     ) -> Result<MessagesResponse, MicroClawError> {
         let messages = sanitize_messages(messages);
@@ -1047,7 +1100,7 @@ impl LlmProvider for AnthropicProvider {
             stream: Some(true),
         };
 
-        self.send_message_stream_single_pass(&request, text_tx)
+        self.send_message_stream_single_pass(&request, text_tx, reasoning_tx)
             .await
     }
 }
@@ -1652,8 +1705,9 @@ impl LlmProvider for OpenAiProvider {
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
         text_tx: Option<&UnboundedSender<String>>,
+        reasoning_tx: Option<&UnboundedSender<String>>,
     ) -> Result<MessagesResponse, MicroClawError> {
-        self.send_message_stream_with_model(system, messages, tools, text_tx, None)
+        self.send_message_stream_with_model(system, messages, tools, text_tx, reasoning_tx, None)
             .await
     }
 
@@ -1663,6 +1717,7 @@ impl LlmProvider for OpenAiProvider {
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
         text_tx: Option<&UnboundedSender<String>>,
+        reasoning_tx: Option<&UnboundedSender<String>>,
         model_override: Option<&str>,
     ) -> Result<MessagesResponse, MicroClawError> {
         let model = resolve_request_model(&self.provider, &self.model, model_override);
@@ -1808,6 +1863,7 @@ impl LlmProvider for OpenAiProvider {
                 process_openai_stream_event(
                     &data,
                     text_tx,
+                    reasoning_tx,
                     &mut text,
                     &mut reasoning_text,
                     &mut stop_reason,
@@ -1823,6 +1879,7 @@ impl LlmProvider for OpenAiProvider {
             process_openai_stream_event(
                 &data,
                 text_tx,
+                reasoning_tx,
                 &mut text,
                 &mut reasoning_text,
                 &mut stop_reason,

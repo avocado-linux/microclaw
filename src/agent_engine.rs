@@ -55,6 +55,14 @@ pub enum AgentEvent {
     TextDelta {
         delta: String,
     },
+    /// Streaming chunk of extended-thinking / reasoning content from the
+    /// model. Separated from [`TextDelta`] so chat UIs can render it in a
+    /// collapsed "thinking" disclosure distinct from the visible reply.
+    /// Emitted as the Anthropic `thinking_delta` (or OpenAI-style
+    /// `reasoning_content` / `thought`) arrives on the LLM stream.
+    ThoughtDelta {
+        delta: String,
+    },
     /// Emitted when a tool execution wave starts (parallel mode).
     ToolWaveStart {
         wave: usize,
@@ -1018,10 +1026,17 @@ async fn process_with_agent_logic(
 
         let response = if let Some(tx) = event_tx {
             let (llm_tx, mut llm_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (reasoning_tx, mut reasoning_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let forward_tx = tx.clone();
             let forward_handle = tokio::spawn(async move {
                 while let Some(delta) = llm_rx.recv().await {
                     let _ = forward_tx.send(AgentEvent::TextDelta { delta });
+                }
+            });
+            let reasoning_forward_tx = tx.clone();
+            let reasoning_forward_handle = tokio::spawn(async move {
+                while let Some(delta) = reasoning_rx.recv().await {
+                    let _ = reasoning_forward_tx.send(AgentEvent::ThoughtDelta { delta });
                 }
             });
             let response = if let Some(provider) = scoped_provider.as_ref() {
@@ -1031,6 +1046,7 @@ async fn process_with_agent_logic(
                         messages.clone(),
                         Some(tool_defs.clone()),
                         Some(&llm_tx),
+                        Some(&reasoning_tx),
                         Some(&effective_model),
                     )
                     .await?
@@ -1042,12 +1058,15 @@ async fn process_with_agent_logic(
                         messages.clone(),
                         Some(tool_defs.clone()),
                         Some(&llm_tx),
+                        Some(&reasoning_tx),
                         Some(&effective_model),
                     )
                     .await?
             };
             drop(llm_tx);
+            drop(reasoning_tx);
             let _ = forward_handle.await;
+            let _ = reasoning_forward_handle.await;
             response
         } else if let Some(provider) = scoped_provider.as_ref() {
             provider

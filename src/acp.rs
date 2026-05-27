@@ -309,11 +309,20 @@ impl Agent for MicroClawAcpAgent {
         let session_id = args.session_id.clone();
         let forward_task = tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
-                if let AgentEvent::TextDelta { delta } = event {
-                    let _ = outbound_tx.send(OutboundNotification {
-                        session_id: session_id.clone(),
-                        update: SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
-                    });
+                match event {
+                    AgentEvent::TextDelta { delta } => {
+                        let _ = outbound_tx.send(OutboundNotification {
+                            session_id: session_id.clone(),
+                            update: SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
+                        });
+                    }
+                    AgentEvent::ThoughtDelta { delta } => {
+                        let _ = outbound_tx.send(OutboundNotification {
+                            session_id: session_id.clone(),
+                            update: SessionUpdate::AgentThoughtChunk(ContentChunk::new(delta.into())),
+                        });
+                    }
+                    _ => {}
                 }
             }
         });
