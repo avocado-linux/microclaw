@@ -126,6 +126,7 @@ impl ToolRegistry {
         channel_registry: Arc<ChannelRegistry>,
         db: Arc<Database>,
         memory_backend: Arc<MemoryBackend>,
+        run_hub: crate::web::RunHub,
     ) -> Self {
         let working_dir = PathBuf::from(&config.working_dir);
         if let Err(e) = std::fs::create_dir_all(&working_dir) {
@@ -250,6 +251,7 @@ impl ToolRegistry {
                 config,
                 db.clone(),
                 channel_registry.clone(),
+                run_hub.clone(),
             )),
             Box::new(subagents::SubagentsListTool::new(db.clone())),
             Box::new(subagents::SubagentsInfoTool::new(db.clone())),
@@ -261,17 +263,20 @@ impl ToolRegistry {
                 config,
                 db.clone(),
                 channel_registry.clone(),
+                run_hub.clone(),
             )),
             Box::new(subagents::SubagentsOrchestrateTool::new(
                 config,
                 db.clone(),
                 channel_registry.clone(),
+                run_hub.clone(),
             )),
             Box::new(subagents::SubagentsLogTool::new(db.clone())),
             Box::new(subagents::SubagentsRetryAnnouncesTool::new(
                 config,
                 db.clone(),
                 channel_registry.clone(),
+                run_hub.clone(),
             )),
             Box::new(
                 activate_skill::ActivateSkillTool::new_with_runtime(
@@ -358,6 +363,7 @@ impl ToolRegistry {
         db: Arc<Database>,
         channel_registry: Option<Arc<ChannelRegistry>>,
         allow_session_tools: bool,
+        run_hub: crate::web::RunHub,
     ) -> Self {
         let working_dir = PathBuf::from(&config.working_dir);
         if let Err(e) = std::fs::create_dir_all(&working_dir) {
@@ -444,6 +450,7 @@ impl ToolRegistry {
                     config,
                     db.clone(),
                     channel_registry.clone(),
+                    run_hub.clone(),
                 )));
                 tools.push(Box::new(subagents::SubagentsListTool::new(db.clone())));
                 tools.push(Box::new(subagents::SubagentsInfoTool::new(db.clone())));
@@ -455,6 +462,7 @@ impl ToolRegistry {
                     config,
                     db.clone(),
                     channel_registry.clone(),
+                    run_hub.clone(),
                 )));
                 tools.push(Box::new(subagents::SubagentsLogTool::new(db.clone())));
             }

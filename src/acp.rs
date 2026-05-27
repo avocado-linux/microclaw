@@ -51,11 +51,13 @@ pub async fn serve(
         MemoryMcpClient::discover(&mcp_manager),
         &config.data_dir,
     ));
+    let run_hub = crate::web::RunHub::default();
     let tools = ToolRegistry::new(
         &config,
         channel_registry.clone(),
         db.clone(),
         memory_backend.clone(),
+        run_hub.clone(),
     );
     let mut tools = tools;
     for (server, tool_info) in mcp_manager.all_tools() {
@@ -85,7 +87,7 @@ pub async fn serve(
         metric_exporter: None,
         trace_exporter: None,
         log_exporter: None,
-        run_hub: crate::web::RunHub::default(),
+        run_hub,
     });
 
     crate::scheduler::spawn_scheduler(app_state.clone());

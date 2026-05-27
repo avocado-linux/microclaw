@@ -470,11 +470,19 @@ pub async fn run(
         crate::memory_backend::MemoryMcpClient::discover(&mcp_manager),
         &config.data_dir,
     ));
+    // Single RunHub shared between the tool registry (where sub-agent
+    // announces publish from) and AppState (where the scheduler + the
+    // subagent announce relay publish from, and where the WS
+    // `sessions.subscribe` consumer tails events). Without sharing,
+    // tools would publish into a different RunHub than subscribers
+    // tail and the sub-agent → desktop chat path would silently no-op.
+    let run_hub = crate::web::RunHub::default();
     let tools = ToolRegistry::new(
         &config,
         channel_registry.clone(),
         db.clone(),
         memory_backend.clone(),
+        run_hub.clone(),
     );
     let mut tools = tools;
 
@@ -514,7 +522,7 @@ pub async fn run(
         metric_exporter,
         trace_exporter,
         log_exporter,
-        run_hub: crate::web::RunHub::default(),
+        run_hub,
     });
 
     if let Err(err) = state.memory_backend.run_startup_health_check().await {
@@ -541,6 +549,7 @@ pub async fn run(
                 &relay_state.config,
                 relay_state.channel_registry.clone(),
                 relay_state.db.clone(),
+                &relay_state.run_hub,
                 50,
             )
             .await;
@@ -557,6 +566,7 @@ pub async fn run(
                     &relay_state.config,
                     relay_state.channel_registry.clone(),
                     relay_state.db.clone(),
+                    &relay_state.run_hub,
                     50,
                 )
                 .await;

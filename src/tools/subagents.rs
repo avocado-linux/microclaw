@@ -277,6 +277,7 @@ struct RunSubAgentTaskParams {
     task: String,
     context: String,
     local_cancel: Arc<AtomicBool>,
+    run_hub: crate::web::RunHub,
 }
 
 async fn run_sub_agent_task(
@@ -295,6 +296,7 @@ async fn run_sub_agent_task(
         task,
         context,
         local_cancel,
+        run_hub,
     } = params;
     if matches!(runtime, SubagentExecutionRuntime::Acp) {
         let Some(acp_target) = acp_target else {
@@ -322,6 +324,7 @@ async fn run_sub_agent_task(
         db.clone(),
         Some(channel_registry),
         allow_session_tools,
+        run_hub,
     );
     let tool_defs = tools.definitions().to_vec();
 
@@ -552,6 +555,7 @@ pub async fn flush_pending_announces_once(
     config: &Config,
     channel_registry: Arc<ChannelRegistry>,
     db: Arc<Database>,
+    run_hub: &crate::web::RunHub,
     max_batch: usize,
 ) -> usize {
     let now = chrono::Utc::now().to_rfc3339();
@@ -570,6 +574,20 @@ pub async fn flush_pending_announces_once(
     let mut processed = 0usize;
     for row in rows {
         let bot_username = config.bot_username_for_channel(&row.caller_channel);
+
+        // Fan the announce onto the per-session broadcast BEFORE the
+        // channel-delivery attempt. Mirrors the scheduler path: when the
+        // chat's configured channel has no working push (web/ACP chats
+        // — WebAdapter's send_text is a no-op), the older code dropped
+        // the sub-agent's completion message on the floor. Publishing
+        // here means `sessions.subscribe` consumers (the desktop chat
+        // panel via agent_ws.rs) always see the announce, independent
+        // of what the channel layer does next.
+        let session_key = format!("chat:{}", row.chat_id);
+        let _ = run_hub
+            .publish_internal_run(&session_key, bot_username.clone(), row.payload_text.clone())
+            .await;
+
         let delivery = deliver_and_store_bot_message(
             channel_registry.as_ref(),
             db.clone(),
@@ -616,14 +634,21 @@ pub struct SessionsSpawnTool {
     config: Config,
     db: Arc<Database>,
     channel_registry: Arc<ChannelRegistry>,
+    run_hub: crate::web::RunHub,
 }
 
 impl SessionsSpawnTool {
-    pub fn new(config: &Config, db: Arc<Database>, channel_registry: Arc<ChannelRegistry>) -> Self {
+    pub fn new(
+        config: &Config,
+        db: Arc<Database>,
+        channel_registry: Arc<ChannelRegistry>,
+        run_hub: crate::web::RunHub,
+    ) -> Self {
         Self {
             config: config.clone(),
             db,
             channel_registry,
+            run_hub,
         }
     }
 }
@@ -870,6 +895,7 @@ impl Tool for SessionsSpawnTool {
         };
         let channel_registry = self.channel_registry.clone();
         let subagent_channel_registry = self.channel_registry.clone();
+        let run_hub = self.run_hub.clone();
         tokio::spawn(async move {
             let run_id_for_finish = run_id_async.clone();
             let _ = call_blocking(db.clone(), {
@@ -920,6 +946,7 @@ impl Tool for SessionsSpawnTool {
                 task: task_async,
                 context: context_async,
                 local_cancel,
+                run_hub: run_hub.clone(),
             });
 
             let final_outcome = if timeout_secs > 0 {
@@ -1017,7 +1044,7 @@ impl Tool for SessionsSpawnTool {
                             db.enqueue_subagent_announce(&rid, chat_id, &caller_channel, &payload)
                         })
                         .await;
-                        let _ = flush_pending_announces_once(&cfg, channel_registry, db, 10).await;
+                        let _ = flush_pending_announces_once(&cfg, channel_registry, db, &run_hub, 10).await;
                     }
                     Err(e) => {
                         warn!("failed to build announce payload for run {run_id_async}: {e}");
@@ -1342,6 +1369,7 @@ pub struct SubagentsRetryAnnouncesTool {
     config: Config,
     db: Arc<Database>,
     channel_registry: Arc<ChannelRegistry>,
+    run_hub: crate::web::RunHub,
 }
 
 pub struct SubagentsFocusTool {
@@ -1524,14 +1552,21 @@ pub struct SubagentsSendTool {
     config: Config,
     db: Arc<Database>,
     channel_registry: Arc<ChannelRegistry>,
+    run_hub: crate::web::RunHub,
 }
 
 impl SubagentsSendTool {
-    pub fn new(config: &Config, db: Arc<Database>, channel_registry: Arc<ChannelRegistry>) -> Self {
+    pub fn new(
+        config: &Config,
+        db: Arc<Database>,
+        channel_registry: Arc<ChannelRegistry>,
+        run_hub: crate::web::RunHub,
+    ) -> Self {
         Self {
             config: config.clone(),
             db,
             channel_registry,
+            run_hub,
         }
     }
 }
@@ -1591,8 +1626,12 @@ impl Tool for SubagentsSendTool {
             Err(e) => return ToolResult::error(format!("Failed loading focused subagent: {e}")),
         };
 
-        let spawn_tool =
-            SessionsSpawnTool::new(&self.config, self.db.clone(), self.channel_registry.clone());
+        let spawn_tool = SessionsSpawnTool::new(
+            &self.config,
+            self.db.clone(),
+            self.channel_registry.clone(),
+            self.run_hub.clone(),
+        );
         let remaining_budget = (parent.token_budget - parent.total_tokens).max(0);
         let parent_runtime = if parent.provider.starts_with("acp") {
             "acp"
@@ -1628,14 +1667,21 @@ pub struct SubagentsOrchestrateTool {
     config: Config,
     db: Arc<Database>,
     channel_registry: Arc<ChannelRegistry>,
+    run_hub: crate::web::RunHub,
 }
 
 impl SubagentsOrchestrateTool {
-    pub fn new(config: &Config, db: Arc<Database>, channel_registry: Arc<ChannelRegistry>) -> Self {
+    pub fn new(
+        config: &Config,
+        db: Arc<Database>,
+        channel_registry: Arc<ChannelRegistry>,
+        run_hub: crate::web::RunHub,
+    ) -> Self {
         Self {
             config: config.clone(),
             db,
             channel_registry,
+            run_hub,
         }
     }
 
@@ -1781,8 +1827,12 @@ impl Tool for SubagentsOrchestrateTool {
         }
         let each_budget = (total_budget / packages.len() as i64).clamp(2_000, total_budget);
 
-        let spawn_tool =
-            SessionsSpawnTool::new(&self.config, self.db.clone(), self.channel_registry.clone());
+        let spawn_tool = SessionsSpawnTool::new(
+            &self.config,
+            self.db.clone(),
+            self.channel_registry.clone(),
+            self.run_hub.clone(),
+        );
         let mut spawned = Vec::new();
         for (idx, pkg) in packages.iter().enumerate() {
             let spawn_input = json!({
@@ -1994,11 +2044,17 @@ impl Tool for SubagentsLogTool {
 }
 
 impl SubagentsRetryAnnouncesTool {
-    pub fn new(config: &Config, db: Arc<Database>, channel_registry: Arc<ChannelRegistry>) -> Self {
+    pub fn new(
+        config: &Config,
+        db: Arc<Database>,
+        channel_registry: Arc<ChannelRegistry>,
+        run_hub: crate::web::RunHub,
+    ) -> Self {
         Self {
             config: config.clone(),
             db,
             channel_registry,
+            run_hub,
         }
     }
 }
@@ -2047,6 +2103,7 @@ impl Tool for SubagentsRetryAnnouncesTool {
             &self.config,
             self.channel_registry.clone(),
             self.db.clone(),
+            &self.run_hub,
             batch,
         )
         .await;
@@ -2082,7 +2139,7 @@ mod tests {
     #[tokio::test]
     async fn test_sessions_spawn_requires_task() {
         let tool =
-            SessionsSpawnTool::new(&test_config(), test_db(), Arc::new(ChannelRegistry::new()));
+            SessionsSpawnTool::new(&test_config(), test_db(), Arc::new(ChannelRegistry::new()), crate::web::RunHub::default());
         let result = tool
             .execute(json!({"__microclaw_auth": {"caller_channel":"web", "caller_chat_id": 1}}))
             .await;
@@ -2093,7 +2150,7 @@ mod tests {
     #[tokio::test]
     async fn test_sessions_spawn_rejects_unknown_runtime() {
         let tool =
-            SessionsSpawnTool::new(&test_config(), test_db(), Arc::new(ChannelRegistry::new()));
+            SessionsSpawnTool::new(&test_config(), test_db(), Arc::new(ChannelRegistry::new()), crate::web::RunHub::default());
         let result = tool
             .execute(json!({
                 "task": "run",
@@ -2108,7 +2165,7 @@ mod tests {
     #[tokio::test]
     async fn test_sessions_spawn_rejects_disabled_acp_runtime() {
         let tool =
-            SessionsSpawnTool::new(&test_config(), test_db(), Arc::new(ChannelRegistry::new()));
+            SessionsSpawnTool::new(&test_config(), test_db(), Arc::new(ChannelRegistry::new()), crate::web::RunHub::default());
         let result = tool
             .execute(json!({
                 "task": "run",
@@ -2125,7 +2182,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.subagents.acp.default_target.enabled = true;
         cfg.subagents.acp.default_target.command = "codex".into();
-        let tool = SessionsSpawnTool::new(&cfg, test_db(), Arc::new(ChannelRegistry::new()));
+        let tool = SessionsSpawnTool::new(&cfg, test_db(), Arc::new(ChannelRegistry::new()), crate::web::RunHub::default());
         let result = tool
             .execute(json!({
                 "task": "run",
@@ -2150,7 +2207,7 @@ mod tests {
                 ..crate::config::SubagentAcpTargetConfig::default()
             },
         );
-        let tool = SessionsSpawnTool::new(&cfg, test_db(), Arc::new(ChannelRegistry::new()));
+        let tool = SessionsSpawnTool::new(&cfg, test_db(), Arc::new(ChannelRegistry::new()), crate::web::RunHub::default());
         let result = tool
             .execute(json!({
                 "task": "run",
